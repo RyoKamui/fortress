@@ -390,7 +390,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn native_bridge_create_backup(request: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -964,6 +967,7 @@ impl GuidanceLanguage {
                 "Optional BIP-39 passphrase" => "BIP-39 附加密码（可选）",
                 "Reveal passphrase" => "显示附加密码",
                 "Include passphrase in encrypted backup" => "将附加密码写入加密备份",
+                "The passphrase is stored inside the encrypted backup file." => "附加密码会保存在加密备份文件内。",
                 "Recovery format" => "备份方式",
                 "Optionally replace the stored mnemonic with threshold recovery shares." => {
                     "可将助记词转换为具有门限保护的 SSKR 份额后再备份。"
@@ -1211,6 +1215,7 @@ impl GuidanceLanguage {
                 "Optional BIP-39 passphrase" => "任意の BIP-39 パスフレーズ",
                 "Reveal passphrase" => "パスフレーズを表示",
                 "Include passphrase in encrypted backup" => "暗号化バックアップに含める",
+                "The passphrase is stored inside the encrypted backup file." => "パスフレーズは暗号化バックアップファイル内に保存されます。",
                 "Recovery format" => "バックアップ方式",
                 "Optionally replace the stored mnemonic with threshold recovery shares." => {
                     "ニーモニックを、しきい値付きの SSKR シェアに変換して保存できます。"
@@ -1468,6 +1473,7 @@ impl GuidanceLanguage {
                 "Optional BIP-39 passphrase" => "BIP-39 패스프레이즈(선택 사항)",
                 "Reveal passphrase" => "패스프레이즈 표시",
                 "Include passphrase in encrypted backup" => "암호화 백업에 패스프레이즈 포함",
+                "The passphrase is stored inside the encrypted backup file." => "패스프레이즈는 암호화된 백업 파일 안에 저장됩니다.",
                 "Recovery format" => "백업 방식",
                 "Optionally replace the stored mnemonic with threshold recovery shares." => {
                     "니모닉을 임계값 방식의 SSKR 복구 조각으로 변환해 저장할 수 있습니다."
@@ -3817,12 +3823,24 @@ impl Bip39Gui {
                         language.text("Include passphrase in encrypted backup"),
                     );
                 });
+                ui.horizontal_wrapped(|ui| {
+                    form_label(ui, "");
+                    ui.label(
+                        egui::RichText::new(
+                            language
+                                .text("The passphrase is stored inside the encrypted backup file."),
+                        )
+                        .small()
+                        .color(muted_text_color()),
+                    );
+                });
                 if !self.backup_passphrase.is_empty() {
                     ui.horizontal(|ui| {
                         form_label(ui, "");
-                        if self.backup_passphrase.as_str()
-                            == self.backup_passphrase_confirmation.as_str()
-                        {
+                        if constant_time_eq(
+                            self.backup_passphrase.as_str(),
+                            self.backup_passphrase_confirmation.as_str(),
+                        ) {
                             success_chip(ui, language.text("Passphrase confirmation matches"));
                         } else {
                             error_chip(ui, language.text("Passphrase confirmation does not match"));

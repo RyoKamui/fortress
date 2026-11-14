@@ -560,6 +560,9 @@ struct CreateBackupView: View {
             .toggleStyle(.checkbox)
           Toggle(model.t("Include passphrase in encrypted backup"), isOn: $model.storePassphrase)
             .toggleStyle(.checkbox)
+          Text(model.t("The passphrase is stored inside the encrypted backup file."))
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         FortressCallout(
           symbol: "exclamationmark.triangle", title: "BIP-39",
