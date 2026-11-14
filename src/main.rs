@@ -307,6 +307,9 @@ fn handle_native_bridge_request(request: &serde_json::Value) -> Result<serde_jso
             let mut os_entropy = [0_u8; 32];
             OsRng.fill_bytes(&mut os_entropy);
             let mut entropy = Zeroizing::new(vec![0_u8; entropy_bytes]);
+            // Invariant: the mouse digest is defense in depth and must never
+            // be trusted as a standalone entropy source — OS entropy is mixed
+            // in on every generation path.
             if let Some(mouse_entropy_hex) = request
                 .get("mouse_entropy_hex")
                 .and_then(serde_json::Value::as_str)
@@ -379,6 +382,17 @@ fn handle_native_bridge_request(request: &serde_json::Value) -> Result<serde_jso
     }
 }
 
+/// Constant-time equality for short secret strings: every byte is folded in so
+/// the comparison does not short-circuit on the first mismatching position.
+/// Length still short-circuits; both sides here are user-typed in the same
+/// dialog, so no secret length is revealed.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn native_bridge_create_backup(request: &serde_json::Value) -> Result<serde_json::Value, String> {
     let language = bridge_language(request)?;
     let phrase = Zeroizing::new(bridge_required_string(request, "phrase")?.to_string());
@@ -387,7 +401,7 @@ fn native_bridge_create_backup(request: &serde_json::Value) -> Result<serde_json
     let passphrase = Zeroizing::new(bridge_optional_string(request, "passphrase").to_string());
     let confirmation =
         Zeroizing::new(bridge_optional_string(request, "passphrase_confirmation").to_string());
-    if passphrase.as_str() != confirmation.as_str() {
+    if !constant_time_eq(passphrase.as_str(), confirmation.as_str()) {
         return Err("The BIP-39 passphrase and confirmation do not match.".to_string());
     }
     let store_passphrase = request
@@ -6988,6 +7002,9 @@ fn share_to_mnemonic(share: &[u8], language: Language) -> String {
     payload.extend_from_slice(&share_len.to_be_bytes());
     payload.extend_from_slice(share);
     let checksum = Sha256::digest(payload.as_slice());
+    // Truncated to 4 bytes on purpose: this detects accidental corruption of a
+    // transcribed share (word slips, typos). It is not an adversarial
+    // integrity mechanism — Shamir recovery rejects tampered shares anyway.
     payload.extend_from_slice(&checksum[..4]);
 
     let mut bit_vec = Zeroizing::new(Vec::with_capacity(payload.len() * 8));
@@ -7043,7 +7060,12 @@ fn mnemonic_to_share(mnemonic: &str, language: Language) -> Option<Vec<u8>> {
     let wordlist = language.word_list();
     let mut bits = Zeroizing::new(Vec::new());
     for word in words {
-        let index = wordlist.iter().position(|&candidate| candidate == word)?;
+        // Shares may be transcribed in mixed case (the BIP-39 wordlists are
+        // lowercase), so compare case-insensitively and fail closed otherwise.
+        let lowered = word.to_lowercase();
+        let index = wordlist
+            .iter()
+            .position(|&candidate| candidate == lowered)?;
         bits.extend(bits_from_u16(index as u16, 11));
     }
     if bits.len() < 16 {
@@ -9444,6 +9466,32 @@ AGE-SECRET-KEY-should-be-ignored
             assert_eq!(contents.lines().count(), 1);
             assert!(mnemonic_to_share(contents.trim(), Language::English).is_some());
         }
+    }
+
+    #[test]
+    fn share_codec_accepts_mixed_case_transcriptions() {
+        let entropy = [7_u8; 32];
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy).unwrap();
+        let share = share_to_mnemonic(&mnemonic.to_entropy(), Language::English);
+        let upper = share.to_uppercase();
+        assert_ne!(upper, share, "test only meaningful if casing differs");
+        let recovered = mnemonic_to_share(&upper, Language::English)
+            .expect("uppercase transcription must still decode");
+        assert_eq!(recovered, mnemonic.to_entropy());
+        let mixed = share
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, word)| {
+                if index % 2 == 0 {
+                    word.to_uppercase()
+                } else {
+                    word.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(mnemonic_to_share(&mixed, Language::English).is_some());
+        assert!(mnemonic_to_share("not a real share phrase", Language::English).is_none());
     }
 
     #[test]

@@ -32,6 +32,10 @@ final class MouseEntropySession: ObservableObject {
   private var viewport = CGSize.zero
   private var enteredFullscreen = false
   private var previousAcceptsMouseMovedEvents = false
+  // The pool starts from a fixed domain string on purpose: it only concentrates
+  // pointer/timing samples. OS randomness is always mixed in by the Rust core
+  // before any seed is derived — never trust this digest as a standalone
+  // entropy source.
   private var pool = Data(SHA256.hash(data: Data("Fortress native mouse event pool v1".utf8)))
 
   init(window: NSWindow?) {
