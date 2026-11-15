@@ -35,6 +35,11 @@ jobs:
           should_build=true
 
           if [[ "$GITHUB_EVENT_NAME" == "schedule" || "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            # The default runner image (node:20-bookworm) ships curl but not jq.
+            if ! command -v jq >/dev/null 2>&1; then
+              apt-get update -qq
+              apt-get install -y -qq jq
+            fi
             release_metadata="$RUNNER_TEMP/age-release.json"
             curl --fail --silent --show-error --location --retry 3 \
               --header "Accept: application/vnd.github+json" \
