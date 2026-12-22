@@ -109,9 +109,10 @@ if [[ ! -x "$bundle_dir/$executable_name" ]] \
     elif command -v powershell.exe >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
       archive_windows="$(cygpath -w "$archive_path")"
       extract_windows="$(cygpath -w "$temp_extract")"
+      archive_windows="${archive_windows//\'/\'\'}"
+      extract_windows="${extract_windows//\'/\'\'}"
       powershell.exe -NoProfile -NonInteractive -Command \
-        'Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force' \
-        "$archive_windows" "$extract_windows"
+        "Expand-Archive -LiteralPath '$archive_windows' -DestinationPath '$extract_windows' -Force"
     else
       echo "No ZIP extractor is available for $archive_path." >&2
       exit 1
