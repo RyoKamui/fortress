@@ -1,0 +1,4 @@
+[advisories]
+# Fortress builds on stable Rust without the AVX-512 curve25519 backend; the
+# advisory only affects builds that explicitly enable that backend on nightly.
+ignore = ["RUSTSEC-2026-0620"]

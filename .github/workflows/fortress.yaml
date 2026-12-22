@@ -8,12 +8,16 @@ on:
   schedule:
     - cron: "17 4 * * 1"
 
-# Forgejo ignores GitHub-style `permissions:` blocks (job capabilities are
-# granted through Authorized Integrations instead), so none are declared here.
+# GitHub uses these permissions; Forgejo ignores GitHub-style `permissions:`
+# blocks (job capabilities are granted through Authorized Integrations).
+permissions:
+  contents: read
 
 jobs:
   resolve-age:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       checksums: ${{ steps.resolve.outputs.checksums }}
@@ -35,11 +39,6 @@ jobs:
           should_build=true
 
           if [[ "$GITHUB_EVENT_NAME" == "schedule" || "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            # The default runner image (node:20-bookworm) ships curl but not jq.
-            if ! command -v jq >/dev/null 2>&1; then
-              apt-get update -qq
-              apt-get install -y -qq jq
-            fi
             release_metadata="$RUNNER_TEMP/age-release.json"
             curl --fail --silent --show-error --location --retry 3 \
               --header "Accept: application/vnd.github+json" \
@@ -47,7 +46,14 @@ jobs:
               --output "$release_metadata" \
               "https://api.github.com/repos/FiloSottile/age/releases/latest"
 
-            latest_tag="$(jq -er '.tag_name' "$release_metadata")"
+            # Node is available on both GitHub runners and Forgejo's node image;
+            # avoid depending on jq/apt availability during scheduled runs.
+            latest_tag="$(node -e '
+              const fs = require("fs");
+              const [file] = process.argv.slice(1);
+              const data = JSON.parse(fs.readFileSync(file, "utf8"));
+              process.stdout.write(String(data.tag_name || ""));
+            ' "$release_metadata")"
             if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
               echo "Invalid age release tag: $latest_tag" >&2
               exit 1
@@ -61,9 +67,13 @@ jobs:
               local archive_extension="$3"
               local asset_name="age-v${resolved_age_version}-${release_os}-${release_arch}.${archive_extension}"
               local digest
-              digest="$(jq -er --arg asset "$asset_name" \
-                '.assets[] | select(.name == $asset) | .digest' \
-                "$release_metadata")"
+              digest="$(node -e '
+                const fs = require("fs");
+                const [file, name] = process.argv.slice(1);
+                const data = JSON.parse(fs.readFileSync(file, "utf8"));
+                const asset = (data.assets || []).find((item) => item && item.name === name);
+                process.stdout.write(asset && typeof asset.digest === "string" ? asset.digest : "");
+              ' "$release_metadata" "$asset_name")"
               digest="${digest#sha256:}"
               if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
                 echo "Missing valid SHA-256 digest for $asset_name" >&2
@@ -93,7 +103,16 @@ jobs:
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add AGE_VERSION AGE_CHECKSUMS
               git commit -m "Update bundled age to v$resolved_age_version"
-              git push origin HEAD:main
+              for attempt in 1 2 3; do
+                if git push origin HEAD:main; then
+                  break
+                fi
+                if [[ "$attempt" == "3" ]]; then
+                  exit 1
+                fi
+                sleep 2
+                git pull --rebase origin main || true
+              done
             fi
           fi
 
@@ -112,19 +131,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-pc-windows-msvc
+          - target: x86_64-pc-windows-msvc
+            github_runner: windows-2025
+            fallback_runner: ubuntu-latest
             artifact_path: target/x86_64-pc-windows-msvc/release/fortress.exe
             package_archive: Fortress-Windows.zip
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
+            github_runner: ubuntu-latest
+            fallback_runner: ubuntu-latest
             artifact_path: target/x86_64-unknown-linux-gnu/release/fortress
             package_archive: Fortress-Linux-Intel-AMD.tar.gz
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            github_runner: ubuntu-24.04-arm
+            fallback_runner: ubuntu-latest
             artifact_path: target/aarch64-unknown-linux-gnu/release/fortress
             package_archive: Fortress-Linux-ARM.tar.gz
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.server_url == 'https://github.com' && matrix.github_runner || matrix.fallback_runner }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
@@ -138,18 +160,13 @@ jobs:
           printf '%s\n' "$RESOLVED_AGE_VERSION" > AGE_VERSION
           printf '%s\n' "$RESOLVED_AGE_CHECKSUMS" > AGE_CHECKSUMS
 
-      - name: Ensure Cargo on PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        shell: bash
-
       - name: Set Up Rust Toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          targets: ${{ matrix.target }}
-          components: rustfmt, clippy
+        shell: bash
+        run: bash scripts/ci-setup-rust.sh "${{ matrix.target }}" "rustfmt,clippy"
 
       - name: Install Linux GUI Build Dependencies
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: runner.os == 'Linux' && !(matrix.target == 'aarch64-unknown-linux-gnu' && runner.arch != 'ARM64')
+        shell: bash
         run: |
           if command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
           $SUDO apt-get update
@@ -163,16 +180,18 @@ jobs:
             libxkbcommon-dev
 
       - name: Install Windows Cross Toolchain
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-pc-windows-msvc' && runner.os == 'Linux'
+        shell: bash
         run: |
           if command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
           $SUDO apt-get update
           $SUDO apt-get install -y clang lld llvm binutils-mingw-w64-x86-64 zip unzip
-          # Debian's clang has no `clang-cl` binary; a symlink selects the
-          # MSVC-compatible driver mode (argv[0]-based).
-          $SUDO ln -sf /usr/lib/llvm-14/bin/clang /usr/local/bin/clang-cl
-          echo "/usr/lib/llvm-14/bin" >> "$GITHUB_PATH"
-          curl -sSfL \
+          clang_path="$(readlink -f "$(command -v clang)")"
+          clang_dir="$(dirname "$clang_path")"
+          $SUDO ln -sf "$clang_path" /usr/local/bin/clang-cl
+          printf '%s\n' "$clang_dir" >> "$GITHUB_PATH"
+          export PATH="$clang_dir:$PATH"
+          curl -fsSL --retry 3 --retry-connrefused \
             "https://github.com/rust-cross/cargo-xwin/releases/download/v0.23.1/cargo-xwin-v0.23.1.x86_64-unknown-linux-musl.tar.gz" \
             -o "$RUNNER_TEMP/cargo-xwin.tar.gz"
           echo "c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360  $RUNNER_TEMP/cargo-xwin.tar.gz" | sha256sum -c -
@@ -182,10 +201,36 @@ jobs:
           clang-cl --version | head -n 1
 
       - name: Install ARM64 Cross Toolchain
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: matrix.target == 'aarch64-unknown-linux-gnu' && runner.arch != 'ARM64'
+        shell: bash
         run: |
           if command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
-          $SUDO dpkg --add-architecture arm64
+          if ! dpkg --print-foreign-architectures | grep -qx arm64; then
+            $SUDO dpkg --add-architecture arm64
+          fi
+          . /etc/os-release
+          codename="${VERSION_CODENAME:-noble}"
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
+              $SUDO sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            fi
+            $SUDO tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null <<EOF
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: ${codename} ${codename}-updates ${codename}-backports
+          Components: main restricted universe multiverse
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            $SUDO tee /etc/apt/sources.list.d/ubuntu-arm64-security.sources >/dev/null <<EOF
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: ${codename}-security
+          Components: main restricted universe multiverse
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          fi
           $SUDO apt-get update
           $SUDO apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             libgtk-3-dev:arm64 \
@@ -200,7 +245,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo Build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -208,22 +253,29 @@ jobs:
           path: |
             target
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check Formatting
         if: matrix.target != 'x86_64-pc-windows-msvc' && matrix.target != 'aarch64-unknown-linux-gnu'
+        shell: bash
         run: bash scripts/cargo-sanitized.sh fmt --check
 
       - name: Run Clippy
         if: matrix.target != 'x86_64-pc-windows-msvc' && matrix.target != 'aarch64-unknown-linux-gnu'
+        shell: bash
         run: bash scripts/cargo-sanitized.sh clippy --locked --all-targets -- -D warnings
 
       - name: Build Binary
-        if: matrix.target != 'x86_64-pc-windows-msvc' && matrix.target != 'aarch64-unknown-linux-gnu'
+        if: >-
+          matrix.target == 'x86_64-unknown-linux-gnu' ||
+          (matrix.target == 'x86_64-pc-windows-msvc' && runner.os == 'Windows') ||
+          (matrix.target == 'aarch64-unknown-linux-gnu' && runner.arch == 'ARM64')
+        shell: bash
         run: bash scripts/cargo-sanitized.sh build --release --locked --target ${{ matrix.target }}
 
       - name: Cross-Build ARM64 Binary
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: matrix.target == 'aarch64-unknown-linux-gnu' && runner.arch != 'ARM64'
+        shell: bash
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -234,17 +286,20 @@ jobs:
         run: bash scripts/cargo-sanitized.sh build --release --locked --target aarch64-unknown-linux-gnu
 
       - name: Cross-Build Windows Binary
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-pc-windows-msvc' && runner.os == 'Linux'
+        shell: bash
         env:
           XWIN_ARCH: x86_64
         run: bash scripts/cargo-sanitized.sh xwin build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Run Tests
         if: matrix.target != 'x86_64-pc-windows-msvc' && matrix.target != 'aarch64-unknown-linux-gnu'
+        shell: bash
         run: bash scripts/cargo-sanitized.sh test --locked --verbose
 
       - name: Package Linux AppDir
         if: contains(matrix.target, 'linux')
+        shell: bash
         run: |
           bash scripts/package-linux.sh "${{ matrix.artifact_path }}" "Fortress.AppDir"
           tar -czf "${{ matrix.package_archive }}" "Fortress.AppDir"
@@ -255,19 +310,26 @@ jobs:
         run: bash scripts/package-windows.sh "${{ matrix.artifact_path }}" "Fortress Windows"
 
       - name: Archive Windows App
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-pc-windows-msvc' && runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath 'Fortress Windows' -DestinationPath '${{ matrix.package_archive }}' -Force
+
+      - name: Archive Windows App
+        if: matrix.target == 'x86_64-pc-windows-msvc' && runner.os != 'Windows'
+        shell: bash
         run: zip -r "${{ matrix.package_archive }}" "Fortress Windows"
 
       - name: Check Binary Path Leaks
         if: runner.os != 'Windows'
+        shell: bash
         run: bash scripts/check-binary-paths.sh "${{ matrix.artifact_path }}"
 
       - name: Upload Ready-to-Use Package
-        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5 (Forgejo fork)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.package_archive }}
           path: ${{ matrix.package_archive }}
           if-no-files-found: error
+          archive: false
 
   build-macos:
     needs: resolve-age
@@ -285,21 +347,15 @@ jobs:
           printf '%s\n' "$RESOLVED_AGE_VERSION" > AGE_VERSION
           printf '%s\n' "$RESOLVED_AGE_CHECKSUMS" > AGE_CHECKSUMS
 
-      - name: Ensure Cargo on PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        shell: bash
-
       - name: Set Up Rust Toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-          components: rustfmt, clippy
+        shell: bash
+        run: bash scripts/ci-setup-rust.sh "aarch64-apple-darwin,x86_64-apple-darwin" "rustfmt,clippy"
 
       - name: Cache Cargo Registry
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cargo/registry
-          key: macos-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo Build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -307,20 +363,24 @@ jobs:
           path: |
             target
             ~/.cargo/git
-          key: macos-universal-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-universal-cargo-build-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check Formatting
+        shell: bash
         run: bash scripts/cargo-sanitized.sh fmt --check
 
       - name: Run Clippy
+        shell: bash
         run: bash scripts/cargo-sanitized.sh clippy --locked --all-targets -- -D warnings
 
       - name: Build Both Mac Architectures
+        shell: bash
         run: |
           bash scripts/cargo-sanitized.sh build --release --locked --target aarch64-apple-darwin
           bash scripts/cargo-sanitized.sh build --release --locked --target x86_64-apple-darwin
 
       - name: Run Tests
+        shell: bash
         run: bash scripts/cargo-sanitized.sh test --locked --verbose
 
       - name: Configure macOS Developer ID Signing
@@ -381,24 +441,23 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent Fortress.app Fortress-macOS.zip
 
       - name: Upload Fortress for macOS
-        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5 (Forgejo fork)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: Fortress-macOS
           path: Fortress-macOS.zip
           if-no-files-found: error
+          archive: false
 
   security-audit:
+    needs: resolve-age
+    if: github.event_name != 'schedule' || needs.resolve-age.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
 
-      - name: Ensure Cargo on PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        shell: bash
-
       - name: Set Up Rust Toolchain
-        uses: https://github.com/dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        shell: bash
+        run: bash scripts/ci-setup-rust.sh "" ""
 
       - name: Cache Cargo Registry
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -406,8 +465,31 @@ jobs:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Cache cargo-audit
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-0.22.1
+
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        shell: bash
+        run: |
+          if [[ ! -x "$HOME/.cargo/bin/cargo-audit" ]]; then
+            cargo install cargo-audit --locked --version 0.22.1
+          fi
+          chmod +x "$HOME/.cargo/bin/cargo-audit" 2>/dev/null || true
+          cargo audit --version
 
       - name: Run Dependency Audit
-        run: cargo audit
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if cargo audit; then
+              exit 0
+            fi
+            if [[ "$attempt" == "3" ]]; then
+              exit 1
+            fi
+            echo "cargo audit failed; retrying in case the advisory database update was transient..."
+            sleep 5
+          done
